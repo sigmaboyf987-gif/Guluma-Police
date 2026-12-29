@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="om">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Guluma Police</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    body { margin: 0; background: #0f172a; color: #fff; font-family: sans-serif; overflow: hidden; display: flex; flex-direction: column; align-items: center; }
+    canvas { display: block; background: #1e293b; border-bottom: 3px solid #38bdf8; max-width: 100%; height: auto; touch-action: none; }
+    .hud { position: absolute; top: 8px; left: 12px; font-size: 13px; pointer-events: none; text-shadow: 1px 1px 2px #000; }
+    .controls {
+      position: fixed; bottom: 16px; left: 0; right: 0;
+      display: flex; justify-content: space-between; padding: 0 20px; pointer-events: none;
+    }
+    .btn-group { display: flex; gap: 10px; pointer-events: auto; }
+    .btn {
+      width: 56px; height: 56px; border-radius: 50%;
+      background: rgba(56, 189, 248, 0.25); border: 2px solid #38bdf8;
+      color: #fff; font-size: 16px; font-weight: bold;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .btn:active { background: rgba(56, 189, 248, 0.6); }
+    .btn-fire { background: rgba(239, 68, 68, 0.3); border-color: #ef4444; }
+    .btn-fire:active { background: rgba(239, 68, 68, 0.7); }
+    .btn-swap { background: rgba(250, 204, 21, 0.25); border-color: #facc15; font-size: 12px; }
+    @media (min-width: 900px) { .controls { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <strong>Guluma Police</strong> | Qabxii: <span id="score">0</span> | Meeshaa: <span id="weaponName">Pistol (1)</span> | Sochii: <b>A/D</b> | Jetpack: <b>W/Space</b> | Meeshaa: <b>1/2/Q</b>
+  </div>
+  <canvas id="game" width="900" height="520"></canvas>
+
+  <div class="controls">
+    <div class="btn-group">
+      <div class="btn" id="btnLeft">◀</div>
+      <div class="btn" id="btnRight">▶</div>
+    </div>
+    <div class="btn-group">
+      <div class="btn btn-swap" id="btnSwap">1/2</div>
+      <div class="btn" id="btnJet">▲</div>
+      <div class="btn btn-fire" id="btnFire">●</div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const weaponEl = document.getElementById('weaponName');
+
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    }
+    function playShootSound(isRocket) {
+      if (!audioCtx) return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = isRocket ? 'sawtooth' : 'square';
+      const now = audioCtx.currentTime;
+      osc.frequency.setValueAtTime(isRocket ? 210 : 520, now);
+      osc.frequency.exponentialRampToValueAtTime(isRocket ? 55 : 130, now + (isRocket ? 0.22 : 0.08));
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + (isRocket ? 0.24 : 0.09));
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + (isRocket ? 0.25 : 0.1));
+    }
+    function playExplosionSound() {
+      if (!audioCtx) return;
+      const bufferSize = audioCtx.sampleRate * 0.28;
+      const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = buffer;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(650, audioCtx.currentTime);
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(0.22, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.28);
+      noise.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination);
+      noise.start();
+    }
+
+    const keys = {};
+    const mouse = { x: 450, y: 260 };
+    const bullets = [];
+    const explosions = [];
+    let score = 0;
+    let gameOver = false;
+    let currentWeapon = 'pistol';
+    let rocketCooldown = 0;
+
+    const player = {
+      x: 120, y: 100, w: 28, h: 42,
+      vx: 0, vy: 0,
+      speed: 265, gravity: 650, jetpackForce: 1120,
+      fuel: 100, maxFuel: 100,
+      hp: 100, maxHp: 100
+    };
+
+    const bot = {
+      x: 720, y: 100, w: 28, h: 42,
+      vx: 0, vy: 0, speed: 145,
+      hp: 100, maxHp: 100,
+      fireTimer: 1.5
+    };
+
+    const platforms = [
+      { x: 0, y: 480, w: 900, h: 40 },
+      { x: 180, y: 375, w: 190, h: 16 },
+      { x: 530, y: 350, w: 210, h: 16 },
+      { x: 355, y: 255, w: 190, h: 16 },
+      { x: 90, y: 190, w: 160, h: 16 },
+      { x: 650, y: 170, w: 160, h: 16 }
+    ];
+
+    function setWeapon(w) {
+      currentWeapon = w;
+      weaponEl.textContent = w === 'pistol' ? 'Pistol (1)' : 'Rocket Launcher (2)';
+    }
+
+    window.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'Digit1') setWeapon('pistol');
+      if (e.code === 'Digit2' || e.code === 'KeyQ') setWeapon(currentWeapon === 'pistol' ? 'rocket' : 'pistol');
+      if (gameOver && e.code === 'KeyR') resetGame();
+    });
+    window.addEventListener('keyup', e => keys[e.code] = false);
+
+    canvas.addEventListener('mousemove', e => {
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+      mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+    });
+    canvas.addEventListener('mousedown', () => {
+      ensureAudio();
+      if (gameOver) resetGame();
+      else shootPlayer(mouse.x, mouse.y);
+    });
+
+    function bindBtn(id, keyName, onPress) {
+      const el = document.getElementById(id);
+      el.addEventListener('touchstart', e => {
+        e.preventDefault();
+        ensureAudio();
+        if (keyName) keys[keyName] = true;
+        if (onPress) onPress();
+      });
+      el.addEventListener('touchend', e => { e.preventDefault(); if (keyName) keys[keyName] = false; });
+    }
+    bindBtn('btnLeft', 'KeyA');
+    bindBtn('btnRight', 'KeyD');
+    bindBtn('btnJet', 'Space');
+    bindBtn('btnSwap', null, () => setWeapon(currentWeapon === 'pistol' ? 'rocket' : 'pistol'));
+    bindBtn('btnFire', null, () => {
+      if (gameOver) resetGame();
+      else shootPlayer(bot.x + bot.w / 2, bot.y + bot.h / 2);
+    });
+
+    function shootPlayer(tx, ty) {
+      const px = player.x + player.w / 2;
+      const py = player.y + player.h / 2;
+      const angle = Math.atan2(ty - py, tx - px);
+
+      if (currentWeapon === 'rocket') {
+        if (rocketCooldown > 0) return;
+        rocketCooldown = 1.1;
+        const speed = 430;
+        bullets.push({ x: px, y: py, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life: 2.2, owner: 'player', type: 'rocket' });
+        playShootSound(true);
+      } else {
+        const speed = 660;
+        bullets.push({ x: px, y: py, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life: 1.5, owner: 'player', type: 'bullet' });
+        playShootSound(false);
+      }
+    }
+
+    function shootBot() {
+      const bx = bot.x + bot.w / 2;
+      const by = bot.y + bot.h / 2;
+      const angle = Math.atan2((player.y + player.h / 2) - by, (player.x + player.w / 2) - bx);
+      const speed = 420;
+      bullets.push({ x: bx, y: by, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life: 2.0, owner: 'bot', type: 'bullet' });
+      playShootSound(false);
+    }
+
+    function triggerExplosion(x, y, radius, damageToBot, damageToPlayer) {
+      explosions.push({ x, y, r: 8, maxR: radius, alpha: 1 });
+      playExplosionSound();
+
+      const distBot = Math.hypot((bot.x + bot.w / 2) - x, (bot.y + bot.h / 2) - y);
+      if (distBot <= radius && damageToBot > 0) {
+        bot.hp -= damageToBot;
+        if (bot.hp <= 0) { score += 1; scoreEl.textContent = score; respawnBot(); }
+      }
+
+      const distPlayer = Math.hypot((player.x + player.w / 2) - x, (player.y + player.h / 2) - y);
+      if (distPlayer <= radius && damageToPlayer > 0) {
+        player.hp -= damageToPlayer;
+        if (player.hp <= 0) gameOver = true;
+      }
+    }
+
+    function respawnBot() {
+      bot.x = Math.random() > 0.5 ? 780 : 60;
+      bot.y = 80;
+      bot.hp = bot.maxHp;
+      bot.vy = 0;
+    }
+
+    function resetGame() {
+      player.x = 120; player.y = 100; player.vx = 0; player.vy = 0;
+      player.hp = player.maxHp; player.fuel = player.maxFuel;
+      rocketCooldown = 0;
+      score = 0; scoreEl.textContent = score;
+      bullets.length = 0; explosions.length = 0;
+      respawnBot();
+      gameOver = false;
+    }
+
+    function applyPlatforms(entity) {
+      for (const p of platforms) {
+        if (entity.x < p.x + p.w && entity.x + entity.w > p.x && entity.y + entity.h >= p.y && entity.y + entity.h <= p.y + 22 && entity.vy >= 0) {
+          entity.y = p.y - entity.h; entity.vy = 0;
+        }
+      }
+    }
+
+    function hitPlatform(x, y) {
+      return platforms.some(p => x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h);
+    }
+
+    let lastTime = performance.now();
+
+    function update(dt) {
+      if (gameOver) return;
+      rocketCooldown = Math.max(0, rocketCooldown - dt);
+
+      player.vx = 0;
+      if (keys['KeyA'] || keys['ArrowLeft']) player.vx = -player.speed;
+      if (keys['KeyD'] || keys['ArrowRight']) player.vx = player.speed;
+
+      player.vy += player.gravity * dt;
+      const flying = (keys['KeyW'] || keys['Space'] || keys['ArrowUp']) && player.fuel > 0;
+      if (flying) {
+        player.vy -= player.jetpackForce * dt;
+        player.fuel = Math.max(0, player.fuel - 35 * dt);
+      } else {
+        player.fuel = Math.min(player.maxFuel, player.fuel + 22 * dt);
+      }
+
+      player.x = Math.max(0, Math.min(canvas.width - player.w, player.x + player.vx * dt));
+      player.y = Math.max(0, player.y + player.vy * dt);
+      applyPlatforms(player);
+
+      const dx = player.x - bot.x;
+      bot.vx = Math.abs(dx) > 160 ? Math.sign(dx) * bot.speed : 0;
+      bot.vy += 650 * dt;
+      if (bot.y > player.y + 40) bot.vy -= 900 * dt;
+
+      bot.x = Math.max(0, Math.min(canvas.width - bot.w, bot.x + bot.vx * dt));
+      bot.y = Math.max(0, bot.y + bot.vy * dt);
+      applyPlatforms(bot);
+
+      bot.fireTimer -= dt;
+      if (bot.fireTimer <= 0) { shootBot(); bot.fireTimer = 1.45; }
+
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+
+        const wallHit = hitPlatform(b.x, b.y);
+        const hitBot = b.owner === 'player' && b.x > bot.x && b.x < bot.x + bot.w && b.y > bot.y && b.y < bot.y + bot.h;
+        const hitPlayer = b.owner === 'bot' && b.x > player.x && b.x < player.x + player.w && b.y > player.y && b.y < player.y + player.h;
+
+        if (b.type === 'rocket') {
+          if (wallHit || hitBot || b.life <= 0 || b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+            triggerExplosion(b.x, b.y, 78, 60, 12);
+            bullets.splice(i, 1);
+          }
+          continue;
+        }
+
+        if (hitBot) {
+          bot.hp -= 25; bullets.splice(i, 1);
+          if (bot.hp <= 0) { score += 1; scoreEl.textContent = score; respawnBot(); }
+          continue;
+        }
+        if (hitPlayer) {
+          player.hp -= 15; bullets.splice(i, 1);
+          if (player.hp <= 0) gameOver = true;
+          continue;
+        }
+        if (wallHit || b.life <= 0 || b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+          bullets.splice(i, 1);
+        }
+      }
+
+      for (let i = explosions.length - 1; i >= 0; i--) {
+        const ex = explosions[i];
+        ex.r += 260 * dt; ex.alpha -= 3.2 * dt;
+        if (ex.alpha <= 0) explosions.splice(i, 1);
+      }
+    }
+
+    function drawBar(x, y, w, h, ratio, color) {
+      ctx.fillStyle = '#334155'; ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = color; ctx.fillRect(x, y, Math.max(0, w * ratio), h);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#475569';
+      for (const p of platforms) ctx.fillRect(p.x, p.y, p.w, p.h);
+
+      ctx.fillStyle = '#2563eb'; ctx.fillRect(player.x, player.y, player.w, player.h);
+      ctx.fillStyle = '#facc15'; ctx.fillRect(player.x + 16, player.y + 12, 6, 6);
+      drawBar(player.x - 4, player.y - 10, 36, 5, player.hp / player.maxHp, '#22c55e');
+
+      if ((keys['KeyW'] || keys['Space'] || keys['ArrowUp']) && player.fuel > 0 && !gameOver) {
+        ctx.fillStyle = '#f97316'; ctx.fillRect(player.x + 6, player.y + player.h, 8, 12);
+      }
+
+      ctx.fillStyle = '#dc2626'; ctx.fillRect(bot.x, bot.y, bot.w, bot.h);
+      drawBar(bot.x - 4, bot.y - 10, 36, 5, bot.hp / bot.maxHp, '#ef4444');
+
+      drawBar(12, 34, 150, 9, player.hp / player.maxHp, '#22c55e');
+      drawBar(12, 48, 150, 7, player.fuel / player.maxFuel, '#38bdf8');
+      drawBar(12, 60, 150, 6, 1 - Math.min(1, rocketCooldown / 1.1), '#facc15');
+
+      for (const b of bullets) {
+        ctx.fillStyle = b.type === 'rocket' ? '#f97316' : (b.owner === 'player' ? '#fde047' : '#fb7185');
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.type === 'rocket' ? 7 : 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (const ex of explosions) {
+        ctx.save(); ctx.globalAlpha = Math.max(0, ex.alpha);
+        ctx.fillStyle = '#fb923c';
+        ctx.beginPath(); ctx.arc(ex.x, ex.y, Math.min(ex.r, ex.maxR), 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+
+      if (gameOver) {
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 34px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('Taphni Dhumate! (Qabxii: ' + score + ')', canvas.width / 2, canvas.height / 2 - 12);
+        ctx.font = '18px sans-serif'; ctx.fillStyle = '#38bdf8';
+        ctx.fillText("Irra deebi'uuf Click godhi ykn R tuqi", canvas.width / 2, canvas.height / 2 + 24);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
